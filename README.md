@@ -1,5 +1,4 @@
-
-# PrectionGod Cross-Market +EV & Arbitrage API (`x402-arb-api`)
+# PrectionGod Cross-Market +EV & Arbitrage API (`prectiongod-x402-arb-api`)
 
 Autonomous machine-to-machine (M2M) x402 v2 API and remote Streamable HTTP MCP server scanning vig-free sportsbook consensus (`h2h`, `spreads`, `totals`) against **Polymarket** and **Kalshi** for +EV and arbitrage opportunities.
 
