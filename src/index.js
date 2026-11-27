@@ -5,6 +5,8 @@ const NETWORK_V1 = "base";
 const USDC_BASE_ADDRESS = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const WORKER_URL = "https://x402-arb-api.predictiongod.workers.dev";
 const KALSHI_MARKETS_URL = "https://external-api.kalshi.com/trade-api/v2/markets?status=open&limit=200";
+const GLAMA_CLAIM_TOKEN = "glama_claim_Z5uOfXKg70N3F6cH1ERZwUxlPBrlEToc";
+const GLAMA_CLAIM_PATH = "/mcp/.well-known/glama.json";
 
 const TIERS = {
   standard: {
@@ -406,6 +408,18 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
+
+    // Must run before /mcp or payment middleware so Glama verification gets 200 JSON directly
+    if (request.method === "GET" && path === GLAMA_CLAIM_PATH) {
+      return jsonResponse(
+        {
+          $schema: "https://glama.ai/mcp/schemas/connector.json",
+          claim: GLAMA_CLAIM_TOKEN
+        },
+        200,
+        { "Cache-Control": "public, max-age=300" }
+      );
+    }
 
     if (path === "/") {
       return jsonResponse({
