@@ -1,6 +1,6 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.json",
-  "name": "io.github.prectiongod/x402-arb-api",
+  "name": "io.github.predictiongod402/prectiongod-x402-arb-api",
   "title": "PrectionGod Cross-Market +EV & Arbitrage",
   "description": "Scans sportsbooks, Polymarket, and Kalshi for +EV and arbitrage edges via x402 USDC on Base.",
   "version": "1.3.2",
