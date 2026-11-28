@@ -7,6 +7,7 @@ const WORKER_URL = "https://x402-arb-api.predictiongod.workers.dev";
 const KALSHI_MARKETS_URL = "https://external-api.kalshi.com/trade-api/v2/markets?status=open&limit=200";
 const GLAMA_CLAIM_TOKEN = "glama_claim_Z5uOfXKg70N3F6cH1ERZwUxlPBrlEToc";
 const GLAMA_CLAIM_PATH = "/mcp/.well-known/glama.json";
+const SUPPORTED_MCP_VERSIONS = ["2025-03-26", "2024-11-05"];
 
 const TIERS = {
   standard: {
@@ -42,6 +43,36 @@ function jsonResponse(data, status = 200, extraHeaders = {}) {
   });
 }
 
+function encodeBase64Json(obj) {
+  const bytes = new TextEncoder().encode(JSON.stringify(obj));
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function decodePaymentHeader(rawHeader) {
+  if (!rawHeader || typeof rawHeader !== "string") return null;
+  const trimmed = rawHeader.trim();
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    try {
+      const normalized = trimmed.replace(/-/g, "+").replace(/_/g, "/");
+      const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), "=");
+      const binary = atob(padded);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return JSON.parse(new TextDecoder().decode(bytes));
+    } catch {
+      return null;
+    }
+  }
+}
+
 function americanToProb(odds) {
   return odds > 0 ? 100 / (odds + 100) : Math.abs(odds) / (Math.abs(odds) + 100);
 }
@@ -72,7 +103,7 @@ function buildPaymentPayload(resourceUrl, tier) {
       output: {
         type: "json",
         example: {
-          timestamp: "2026-11-27T12:00:00.000Z",
+          timestamp: "2026-11-28T12:00:00.000Z",
           tier: "standard",
           opportunities_found: 1,
           signals: [
@@ -188,30 +219,53 @@ async function handleTieredSignals(request, env, ctx, tierKey) {
   const url = new URL(request.url);
   const sportsParam = (url.searchParams.get("sports") || url.searchParams.get("sport") || tier.defaultSports).split(",").map((s) => s.trim()).filter(Boolean);
   const minEdge = Number(url.searchParams.get("min_edge") || tier.defaultMinEdge);
-  const paymentHeader = request.headers.get("X-PAYMENT") || request.headers.get("PAYMENT-SIGNATURE");
+  const rawPaymentHeader = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
   const paymentPayload402 = buildPaymentPayload(request.url, tier);
+  const encodedReq = encodeBase64Json(paymentPayload402);
 
-  if (!paymentHeader) {
-    const encodedReq = btoa(JSON.stringify(paymentPayload402));
+  if (!rawPaymentHeader) {
     return jsonResponse(paymentPayload402, 402, {
       "PAYMENT-REQUIRED": encodedReq,
       "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE"
     });
   }
 
+  const paymentPayload = decodePaymentHeader(rawPaymentHeader);
+  if (!paymentPayload) {
+    return jsonResponse(
+      { ...paymentPayload402, error: "Malformed payment header" },
+      402,
+      {
+        "PAYMENT-REQUIRED": encodedReq,
+        "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE"
+      }
+    );
+  }
+
   try {
     const verifyRes = await fetch(`${FACILITATOR_URL}/verify`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ x402Version: 2, paymentHeader, paymentRequirements: paymentPayload402.accepts[0] })
+      body: JSON.stringify({
+        x402Version: 2,
+        paymentPayload,
+        paymentRequirements: paymentPayload402.accepts[0]
+      })
     });
     const verifyData = await verifyRes.json().catch(() => ({}));
     if (!verifyRes.ok || verifyData?.isValid === false) {
-      return jsonResponse({ ...paymentPayload402, error: "Invalid or unverified payment", details: verifyData }, 402);
+      return jsonResponse(
+        { ...paymentPayload402, error: "Invalid or unverified payment", details: verifyData },
+        402,
+        {
+          "PAYMENT-REQUIRED": encodedReq,
+          "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE"
+        }
+      );
     }
 
     const cache = caches.default;
-    const cacheKey = new Request(`https://cache.internal/v1/${tierKey}?sports=${encodeURIComponent(sportsParam.join(","))}&edge=${minEdge}&v=1.3.2`, { method: "GET" });
+    const cacheKey = new Request(`https://cache.internal/v1/${tierKey}?sports=${encodeURIComponent(sportsParam.join(","))}&edge=${minEdge}&v=1.3.4`, { method: "GET" });
     const cachedResponse = await cache.match(cacheKey);
     let dataResponse;
 
@@ -344,15 +398,35 @@ async function handleTieredSignals(request, env, ctx, tierKey) {
       dataResponse = freshResponse;
     }
 
-    await fetch(`${FACILITATOR_URL}/settle`, {
+    const settleRes = await fetch(`${FACILITATOR_URL}/settle`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ x402Version: 2, paymentHeader, paymentRequirements: paymentPayload402.accepts[0] })
-    }).catch(() => {});
+      body: JSON.stringify({
+        x402Version: 2,
+        paymentPayload,
+        paymentRequirements: paymentPayload402.accepts[0]
+      })
+    }).catch(() => null);
 
-    return dataResponse;
+    const settleData = settleRes && settleRes.ok ? await settleRes.json().catch(() => ({})) : {};
+    const outHeaders = { "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE" };
+    if (Object.keys(settleData).length > 0) {
+      outHeaders["PAYMENT-RESPONSE"] = encodeBase64Json(settleData);
+    }
+
+    return new Response(dataResponse.body, {
+      status: dataResponse.status,
+      headers: { ...Object.fromEntries(dataResponse.headers.entries()), ...outHeaders }
+    });
   } catch (err) {
-    return jsonResponse({ ...paymentPayload402, error: "Payment verification or engine error", details: err.message }, 402);
+    return jsonResponse(
+      { ...paymentPayload402, error: "Payment verification or engine error", details: err.message },
+      402,
+      {
+        "PAYMENT-REQUIRED": encodedReq,
+        "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE"
+      }
+    );
   }
 }
 
@@ -360,6 +434,10 @@ async function handleMcpPost(request, env, ctx) {
   const body = await request.json().catch(() => ({}));
   const id = body.id ?? 1;
   const method = body.method;
+  const requestedProtocol = body.params?.protocolVersion;
+  const protocolVersion = SUPPORTED_MCP_VERSIONS.includes(requestedProtocol)
+    ? requestedProtocol
+    : "2025-03-26";
 
   const toolDefinition = {
     name: "get_cross_market_ev_signals",
@@ -377,7 +455,15 @@ async function handleMcpPost(request, env, ctx) {
   };
 
   if (method === "initialize" || method === "server/discover") {
-    return jsonResponse({ jsonrpc: "2.0", id, result: { protocolVersion: "2026-07-28", capabilities: { tools: {}, resources: {}, prompts: {} }, serverInfo: { name: "prectiongod-arb-mcp", version: "1.3.2" } } });
+    return jsonResponse({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion,
+        capabilities: { tools: {}, resources: {}, prompts: {} },
+        serverInfo: { name: "prectiongod-arb-mcp", version: "1.3.4" }
+      }
+    });
   }
   if (method === "notifications/initialized") return new Response(null, { status: 202 });
   if (method === "tools/list") return jsonResponse({ jsonrpc: "2.0", id, result: { tools: [toolDefinition] } });
@@ -392,8 +478,16 @@ async function handleMcpPost(request, env, ctx) {
     if (args.sport) qs.set("sports", args.sport);
     if (args.min_edge != null) qs.set("min_edge", String(args.min_edge));
     const targetUrl = `${WORKER_URL}${routePath}${qs.toString() ? `?${qs.toString()}` : ""}`;
-    const paymentHeader = request.headers.get("X-PAYMENT") || request.headers.get("PAYMENT-SIGNATURE");
-    const internalRes = await handleTieredSignals(new Request(targetUrl, { method: "GET", headers: paymentHeader ? { "X-PAYMENT": paymentHeader } : {} }), env, ctx, tierKey);
+    const paymentHeader = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
+    const internalRes = await handleTieredSignals(
+      new Request(targetUrl, {
+        method: "GET",
+        headers: paymentHeader ? { "PAYMENT-SIGNATURE": paymentHeader } : {}
+      }),
+      env,
+      ctx,
+      tierKey
+    );
     const data = await internalRes.json();
     if (internalRes.status === 402) {
       return jsonResponse({ jsonrpc: "2.0", id, error: { code: 402, message: `Payment Required (${TIERS[tierKey].usdLabel} USDC on Base)`, data } }, 402);
@@ -409,7 +503,6 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    // Must run before /mcp or payment middleware so Glama verification gets 200 JSON directly
     if (request.method === "GET" && path === GLAMA_CLAIM_PATH) {
       return jsonResponse(
         {
@@ -424,7 +517,7 @@ export default {
     if (path === "/") {
       return jsonResponse({
         name: "PrectionGod Cross-Market +EV & Arbitrage API",
-        version: "1.3.2",
+        version: "1.3.4",
         network: NETWORK_V1,
         chainId: NETWORK_V2,
         asset: USDC_BASE_ADDRESS,
@@ -471,7 +564,7 @@ export default {
     if (path === "/openapi.json") {
       return jsonResponse({
         openapi: "3.1.0",
-        info: { title: "PrectionGod Cross-Market +EV & Arbitrage API", version: "1.3.2" },
+        info: { title: "PrectionGod Cross-Market +EV & Arbitrage API", version: "1.3.4" },
         servers: [{ url: WORKER_URL }],
         paths: {
           "/v1/signals": { get: { summary: "Standard tier ($0.005 USDC)", responses: { "200": { description: "OK" }, "402": { description: "Payment Required" } } } },
@@ -485,8 +578,8 @@ export default {
       if (request.method === "POST") return handleMcpPost(request, env, ctx);
       return jsonResponse({
         name: "prectiongod-arb-mcp",
-        version: "1.3.2",
-        protocolVersion: "2026-07-28",
+        version: "1.3.4",
+        protocolVersion: "2025-03-26",
         transport: "streamable-http",
         x402: { network: NETWORK_V2, asset: USDC_BASE_ADDRESS, payTo: PAYOUT_WALLET, tiers: { standard: "5000", pro: "100000", arb: "250000" } }
       });
