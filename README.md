@@ -1,17 +1,21 @@
-# PrectionGod Cross-Market +EV & Arbitrage API (`prectiongod-x402-arb-api`)
+# PredictionGod Cross-Market +EV & Arbitrage API (`x402-arb-api`)
 
-Autonomous machine-to-machine (M2M) x402 v2 API and remote Streamable HTTP MCP server scanning vig-free sportsbook consensus (`h2h`, `spreads`, `totals`) against **Polymarket** and **Kalshi** for +EV and arbitrage opportunities.
+MCP server and HTTP API returning cross-market +EV and arbitrage opportunities comparing sportsbook consensus against Polymarket and Kalshi, monetized via **x402 v2** USDC micropayments on **Base** (`eip155:8453`).
 
-## Endpoints
-- **Free Preview & Sample JSON:** `GET https://x402-arb-api.predictiongod.workers.dev/`
-- **Standard Tier ($0.005 USDC on Base):** `GET https://x402-arb-api.predictiongod.workers.dev/v1/signals`
-- **Pro Multi-Sport Tier ($0.10 USDC on Base):** `GET https://x402-arb-api.predictiongod.workers.dev/v1/signals/pro`
-- **High-Edge Arb Tier ($0.25 USDC on Base):** `GET https://x402-arb-api.predictiongod.workers.dev/v1/signals/arb`
-- **Remote MCP Server (`streamable-http`):** `https://x402-arb-api.predictiongod.workers.dev/mcp`
-- **OpenAPI Spec:** `https://x402-arb-api.predictiongod.workers.dev/openapi.json`
-- **x402 Discovery:** `https://x402-arb-api.predictiongod.workers.dev/.well-known/x402`
+## Endpoints & Pricing (Base USDC)
 
-## Payment Details
-- **Protocol:** x402 v2 (`exact` scheme, Bazaar-validated)
-- **Network:** Base (`eip155:8453`)
-- **Asset:** USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`)
+| Route / Tier | Price | Atomic Units (`6` decimals) | Default Edge Filter |
+| :--- | :--- | :--- | :--- |
+| `GET /v1/signals` (`standard`) | `$0.005 USDC` | `5000` | `>= 2.0%` |
+| `GET /v1/signals/pro` (`pro`) | `$0.10 USDC` | `100000` | `>= 3.5%` |
+| `GET /v1/signals/arb` (`arb`) | `$0.25 USDC` | `250000` | `>= 5.0%` |
+| `POST /mcp` (`get_cross_market_ev_signals`) | Matches selected tier | `5000` / `100000` / `250000` | Tier default or custom `min_edge` |
+
+## Payment & Discovery Config
+
+* **Live Base URL:** `https://x402-arb-api.predictiongod.workers.dev`
+* **MCP Streamable HTTP Endpoint:** `https://x402-arb-api.predictiongod.workers.dev/mcp`
+* **Network:** `eip155:8453` (Base)
+* **Asset (Base USDC):** `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`
+* **Payout Address:** `0xe77F4Cd6497f188034256E0832490f180c1c4A34`
+* **Discovery Routes:** `/.well-known/x402`, `/.well-known/agent.json`, `/.well-known/agent-card.json`, `/.well-known/glama.json`, `/mcp/.well-known/glama.json`, `/openapi.json`
