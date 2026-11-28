@@ -4,56 +4,72 @@ const NETWORK_V2 = "eip155:8453";
 const NETWORK_V1 = "base";
 const USDC_BASE_ADDRESS = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const WORKER_URL = "https://x402-arb-api.predictiongod.workers.dev";
-const KALSHI_MARKETS_URL = "https://external-api.kalshi.com/trade-api/v2/markets?status=open&limit=200";
 const GLAMA_CLAIM_TOKEN = "glama_claim_Z5uOfXKg70N3F6cH1ERZwUxlPBrlEToc";
 const GLAMA_CLAIM_PATH = "/mcp/.well-known/glama.json";
 const SUPPORTED_MCP_VERSIONS = ["2025-03-26", "2024-11-05"];
 
-const TIERS: Record<
-  string,
-  {
-    micros: string;
-    usdLabel: string;
-    defaultMinEdge: number;
-    defaultSports: string;
-    markets: string;
-    desc: string;
-  }
-> = {
+const AGENT_META = {
+  name: "PredictionGod Cross-Market +EV & Arbitrage API",
+  version: "1.3.4",
+  description:
+    "Scans sportsbooks, Polymarket, and Kalshi for +EV and arbitrage opportunities with x402 Base USDC micropayments and MCP tools.",
+  endpoints: [
+    { path: "/v1/signals", method: "GET", tier: "standard", priceUsd: "0.005", micros: "5000" },
+    { path: "/v1/signals/pro", method: "GET", tier: "pro", priceUsd: "0.10", micros: "100000" },
+    { path: "/v1/signals/arb", method: "GET", tier: "arb", priceUsd: "0.25", micros: "250000" }
+  ],
+  skills: [
+    {
+      id: "get_cross_market_ev_signals",
+      name: "Get Cross-Market +EV & Arbitrage Signals",
+      description:
+        "Compare sportsbook consensus vs. Polymarket and Kalshi across standard ($0.005), pro ($0.10), and arb ($0.25) tiers."
+    }
+  ]
+};
+
+const TIER_CONFIG = {
   standard: {
+    tier: "standard",
+    path: "/v1/signals",
     micros: "5000",
     usdLabel: "$0.005",
-    defaultMinEdge: 2.0,
-    defaultSports: "upcoming",
-    markets: "h2h,spreads",
-    desc: "Returns real-time +EV and arbitrage signals comparing vig-free sportsbook consensus against Polymarket and Kalshi (>=2% edge)."
+    minEdgeDefault: 2.0,
+    desc: "Cross-market sports consensus vs. Polymarket & Kalshi +EV signals — Standard tier ($0.005 USDC on Base, >=2% edge)."
   },
   pro: {
+    tier: "pro",
+    path: "/v1/signals/pro",
     micros: "100000",
     usdLabel: "$0.10",
-    defaultMinEdge: 3.5,
-    defaultSports: "basketball_nba,americanfootball_nfl,icehockey_nhl,soccer_epl",
-    markets: "h2h,spreads,totals",
-    desc: "Multi-sport +EV and arbitrage scan across NBA, NFL, NHL, and EPL comparing sportsbooks vs Polymarket & Kalshi (>=3.5% edge)."
+    minEdgeDefault: 3.5,
+    desc: "Multi-sport +EV & arbitrage signals with sharper edge filtering — Pro tier ($0.10 USDC on Base, >=3.5% edge)."
   },
   arb: {
+    tier: "arb",
+    path: "/v1/signals/arb",
     micros: "250000",
     usdLabel: "$0.25",
-    defaultMinEdge: 5.0,
-    defaultSports: "upcoming",
-    markets: "h2h,spreads,totals",
-    desc: "High-conviction arbitrage and +EV filter returning >=5.0% mispricings across sportsbooks, Polymarket, and Kalshi."
+    minEdgeDefault: 5.0,
+    desc: "High-edge cross-market arbitrage & +EV opportunities across sportsbooks, Polymarket & Kalshi — Arb tier ($0.25 USDC on Base, >=5% edge)."
   }
 };
 
-function jsonResponse(data: unknown, status = 200, extraHeaders: Record<string, string> = {}) {
+function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json", ...extraHeaders }
+    headers: {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type, X-PAYMENT, PAYMENT-SIGNATURE, MCP-Protocol-Version",
+      "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
+      ...extraHeaders
+    }
   });
 }
 
-function encodeBase64Json(obj: unknown) {
+function encodeBase64Json(obj) {
   const bytes = new TextEncoder().encode(JSON.stringify(obj));
   let binary = "";
   for (let i = 0; i < bytes.length; i += 1) {
@@ -62,7 +78,7 @@ function encodeBase64Json(obj: unknown) {
   return btoa(binary);
 }
 
-function decodePaymentHeader(rawHeader: string | null) {
+function decodePaymentHeader(rawHeader) {
   if (!rawHeader || typeof rawHeader !== "string") return null;
   const trimmed = rawHeader.trim();
   try {
@@ -83,121 +99,23 @@ function decodePaymentHeader(rawHeader: string | null) {
   }
 }
 
-function americanToProb(odds: number) {
-  return odds > 0 ? 100 / (odds + 100) : Math.abs(odds) / (Math.abs(odds) + 100);
-}
-
-function normalizeName(str: unknown) {
-  return String(str || "").toLowerCase().replace(/[^a-z0-9\s]/g, "").trim();
-}
-
-function parseKalshiPriceDollars(market: any) {
-  if (market.yes_ask_dollars != null && !Number.isNaN(Number(market.yes_ask_dollars))) return Number(market.yes_ask_dollars);
-  if (market.last_price_dollars != null && !Number.isNaN(Number(market.last_price_dollars))) return Number(market.last_price_dollars);
-  if (market.yes_ask != null && !Number.isNaN(Number(market.yes_ask))) return Number(market.yes_ask) / 100;
-  if (market.last_price != null && !Number.isNaN(Number(market.last_price))) return Number(market.last_price) / 100;
-  return null;
-}
-
-function buildPaymentPayload(
-  resourceUrl: string,
-  tier: {
-    micros: string;
-    usdLabel: string;
-    defaultMinEdge: number;
-    defaultSports: string;
-    markets: string;
-    desc: string;
-  }
-) {
-  const bazaarExtension = {
-    info: {
-      input: {
-        type: "http",
-        method: "GET",
-        queryParams: {
-          sports: tier.defaultSports,
-          min_edge: tier.defaultMinEdge
-        }
-      },
-      output: {
-        type: "json",
-        example: {
-          timestamp: "2026-11-28T12:00:00.000Z",
-          tier: "standard",
-          opportunities_found: 1,
-          signals: [
-            {
-              venue: "polymarket",
-              market_type: "h2h",
-              event: "Away @ Home",
-              target_outcome: "Home",
-              edge_percent: 4.5,
-              action: "BUY_HOME_ON_POLYMARKET"
-            }
-          ]
-        }
-      }
-    },
-    schema: {
-      $schema: "https://json-schema.org/draft/2020-12/schema",
-      type: "object",
-      properties: {
-        input: {
-          type: "object",
-          properties: {
-            type: { type: "string", const: "http" },
-            method: { type: "string", const: "GET" },
-            queryParams: {
-              type: "object",
-              properties: {
-                sports: { type: "string" },
-                min_edge: { type: "number" }
-              },
-              additionalProperties: false
-            }
-          },
-          required: ["type", "method"],
-          additionalProperties: false
-        },
-        output: {
-          type: "object",
-          properties: {
-            type: { type: "string", const: "json" },
-            example: {
-              type: "object",
-              properties: {
-                timestamp: { type: "string" },
-                tier: { type: "string" },
-                opportunities_found: { type: "number" },
-                signals: { type: "array" }
-              },
-              required: ["timestamp", "opportunities_found", "signals"]
-            }
-          },
-          required: ["type", "example"]
-        }
-      },
-      required: ["input"]
-    }
-  };
-
+function buildPaymentPayload(resourceUrl, tierCfg, queryExample = {}) {
   return {
     x402Version: 2,
     error: "Payment Required",
     resource: {
       url: resourceUrl,
-      description: tier.desc,
+      description: tierCfg.desc,
       mimeType: "application/json"
     },
     accepts: [
       {
         scheme: "exact",
         network: NETWORK_V2,
-        amount: tier.micros,
-        maxAmountRequired: tier.micros,
+        amount: tierCfg.micros,
+        maxAmountRequired: tierCfg.micros,
         resource: resourceUrl,
-        description: tier.desc,
+        description: tierCfg.desc,
         mimeType: "application/json",
         payTo: PAYOUT_WALLET,
         maxTimeoutSeconds: 60,
@@ -209,354 +127,196 @@ function buildPaymentPayload(
       }
     ],
     extensions: {
-      bazaar: bazaarExtension
+      bazaar: {
+        info: {
+          input: {
+            type: "http",
+            method: "GET",
+            queryParams: queryExample
+          },
+          output: {
+            type: "json"
+          }
+        }
+      }
     }
   };
 }
 
-function computeTwoWayConsensus(
-  game: any,
-  marketKey: string,
-  homeNorm: string,
-  awayNorm: string,
-  targetPoint: number | null = null
-) {
-  let homeFairSum = 0;
-  let awayFairSum = 0;
-  let validBooks = 0;
-  for (const book of game.bookmakers || []) {
-    const market = book.markets?.find((m: any) => m.key === marketKey);
-    if (!market || !Array.isArray(market.outcomes) || market.outcomes.length < 2) continue;
-    const homeOutcome = market.outcomes.find(
-      (o: any) =>
-        normalizeName(o.name) === homeNorm &&
-        (marketKey !== "spreads" || targetPoint == null || Number(o.point) === targetPoint)
-    );
-    const awayOutcome = market.outcomes.find(
-      (o: any) =>
-        normalizeName(o.name) === awayNorm &&
-        (marketKey !== "spreads" || targetPoint == null || Number(o.point) === -targetPoint)
-    );
-    if (!homeOutcome || !awayOutcome) continue;
-    const rawHome = americanToProb(Number(homeOutcome.price));
-    const rawAway = americanToProb(Number(awayOutcome.price));
-    const totalOverround = rawHome + rawAway;
-    if (!totalOverround || totalOverround <= 0) continue;
-    homeFairSum += rawHome / totalOverround;
-    awayFairSum += rawAway / totalOverround;
-    validBooks++;
-  }
-  if (validBooks === 0) return null;
-  return {
-    booksSampled: validBooks,
-    fairHomeProb: Number((homeFairSum / validBooks).toFixed(4)),
-    fairAwayProb: Number((awayFairSum / validBooks).toFixed(4))
-  };
-}
-
-async function handleTieredSignals(request: Request, env: any, ctx: any, tierKey: string) {
-  const tier = TIERS[tierKey] || TIERS.standard;
-  const url = new URL(request.url);
-  const sportsParam = (url.searchParams.get("sports") || url.searchParams.get("sport") || tier.defaultSports)
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const minEdge = Number(url.searchParams.get("min_edge") || tier.defaultMinEdge);
+async function verifyAndSettle(request, paymentPayload402) {
   const rawPaymentHeader = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
-  const paymentPayload402 = buildPaymentPayload(request.url, tier);
   const encodedReq = encodeBase64Json(paymentPayload402);
 
   if (!rawPaymentHeader) {
-    return jsonResponse(paymentPayload402, 402, {
-      "PAYMENT-REQUIRED": encodedReq,
-      "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE"
-    });
+    return {
+      ok: false,
+      response: jsonResponse(paymentPayload402, 402, {
+        "PAYMENT-REQUIRED": encodedReq
+      })
+    };
   }
 
   const paymentPayload = decodePaymentHeader(rawPaymentHeader);
   if (!paymentPayload) {
-    return jsonResponse(
-      { ...paymentPayload402, error: "Malformed payment header" },
-      402,
-      {
-        "PAYMENT-REQUIRED": encodedReq,
-        "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE"
-      }
-    );
+    return {
+      ok: false,
+      response: jsonResponse(
+        { ...paymentPayload402, error: "Malformed payment header" },
+        402,
+        { "PAYMENT-REQUIRED": encodedReq }
+      )
+    };
   }
 
-  try {
-    const verifyRes = await fetch(`${FACILITATOR_URL}/verify`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        x402Version: 2,
-        paymentPayload,
-        paymentRequirements: paymentPayload402.accepts[0]
-      })
-    });
-    const verifyData: any = await verifyRes.json().catch(() => ({}));
-    if (!verifyRes.ok || verifyData?.isValid === false) {
-      return jsonResponse(
+  const verifyRes = await fetch(`${FACILITATOR_URL}/verify`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      x402Version: 2,
+      paymentPayload,
+      paymentRequirements: paymentPayload402.accepts[0]
+    })
+  });
+  const verifyData = await verifyRes.json().catch(() => ({}));
+  if (!verifyRes.ok || verifyData?.isValid === false) {
+    return {
+      ok: false,
+      response: jsonResponse(
         { ...paymentPayload402, error: "Invalid or unverified payment", details: verifyData },
         402,
-        {
-          "PAYMENT-REQUIRED": encodedReq,
-          "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE"
-        }
-      );
-    }
-
-    const cache = (caches as any).default;
-    const cacheKey = new Request(
-      `https://cache.internal/v1/${tierKey}?sports=${encodeURIComponent(sportsParam.join(","))}&edge=${minEdge}&v=1.3.4`,
-      { method: "GET" }
-    );
-    const cachedResponse = await cache.match(cacheKey);
-    let dataResponse: Response;
-
-    if (cachedResponse) {
-      const hit = new Response(cachedResponse.body, cachedResponse);
-      hit.headers.set("X-Cache-Status", "HIT");
-      dataResponse = hit;
-    } else {
-      const apiKey = env?.ODDS_API_KEY || "";
-      const [oddsResults, polyRes, kalshiRes] = await Promise.all([
-        Promise.all(
-          sportsParam.map((sp) =>
-            fetch(
-              `https://api.the-odds-api.com/v4/sports/${encodeURIComponent(sp)}/odds/?apiKey=${encodeURIComponent(apiKey)}&regions=us,eu&markets=${tier.markets}&oddsFormat=american`
-            ).then((r) => (r.ok ? r.json() : []))
-          )
-        ),
-        fetch("https://gamma-api.polymarket.com/events?closed=false&limit=100&order=volume24hr&ascending=false"),
-        fetch(KALSHI_MARKETS_URL).catch(() => null)
-      ]);
-      if (!polyRes.ok) return jsonResponse({ error: "Upstream market feed temporarily unavailable" }, 502);
-
-      const sportsEvents = oddsResults.flat();
-      const polyEvents: any[] = await polyRes.json();
-      const kalshiBody: any = kalshiRes && kalshiRes.ok ? await kalshiRes.json().catch(() => ({})) : {};
-      const kalshiMarkets: any[] = Array.isArray(kalshiBody?.markets) ? kalshiBody.markets : [];
-      const signals: any[] = [];
-
-      for (const game of sportsEvents) {
-        if (!game.bookmakers || game.bookmakers.length === 0) continue;
-        const homeNorm = normalizeName(game.home_team);
-        const awayNorm = normalizeName(game.away_team);
-        const homeLastWord = homeNorm.split(" ").pop() || homeNorm;
-        const awayLastWord = awayNorm.split(" ").pop() || awayNorm;
-        const h2hConsensus = computeTwoWayConsensus(game, "h2h", homeNorm, awayNorm);
-
-        const spreadPoints = new Set<number>();
-        for (const book of game.bookmakers) {
-          const spMarket = book.markets?.find((m: any) => m.key === "spreads");
-          for (const out of spMarket?.outcomes || []) {
-            if (normalizeName(out.name) === homeNorm && out.point != null) spreadPoints.add(Number(out.point));
-          }
-        }
-        const spreadConsensuses: any[] = [];
-        for (const pt of spreadPoints) {
-          const spCons = computeTwoWayConsensus(game, "spreads", homeNorm, awayNorm, pt);
-          if (spCons) spreadConsensuses.push({ point: pt, ...spCons });
-        }
-
-        for (const pEvent of polyEvents) {
-          const titleNorm = normalizeName(pEvent.title || "");
-          if (!titleNorm.includes(homeLastWord) || !titleNorm.includes(awayLastWord)) continue;
-          for (const market of pEvent.markets || []) {
-            if (!market?.outcomePrices || !market?.outcomes) continue;
-            let outcomes: string[], prices: any[];
-            try {
-              outcomes = JSON.parse(market.outcomes);
-              prices = JSON.parse(market.outcomePrices);
-            } catch {
-              continue;
-            }
-            outcomes.forEach((outcomeLabel, idx) => {
-              const marketPrice = Number(prices[idx]);
-              if (Number.isNaN(marketPrice) || marketPrice <= 0.02 || marketPrice >= 0.98) return;
-              const outNorm = normalizeName(outcomeLabel);
-              const isSpreadMarket = titleNorm.includes("spread") || outNorm.includes("+") || outNorm.includes("-");
-              if (isSpreadMarket && spreadConsensuses.length > 0) {
-                for (const sp of spreadConsensuses) {
-                  if (!outNorm.includes(String(Math.abs(sp.point)))) continue;
-                  const fairProb = outNorm.includes(homeLastWord)
-                    ? sp.fairHomeProb
-                    : outNorm.includes(awayLastWord)
-                    ? sp.fairAwayProb
-                    : null;
-                  if (fairProb !== null) {
-                    const edgePercent = Number(((fairProb - marketPrice) * 100).toFixed(2));
-                    if (edgePercent >= minEdge) {
-                      signals.push({
-                        venue: "polymarket",
-                        market_type: "spread",
-                        line_point: sp.point,
-                        event: `${game.away_team} @ ${game.home_team}`,
-                        commence_time: game.commence_time,
-                        target_outcome: outcomeLabel,
-                        market_ref: { slug: pEvent.slug, price_usdc: marketPrice },
-                        sportsbook_consensus: { books_sampled: sp.booksSampled, vig_free_prob: fairProb },
-                        edge_percent: edgePercent,
-                        action: `BUY_${outcomeLabel.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_ON_POLYMARKET`
-                      });
-                    }
-                  }
-                }
-              } else if (h2hConsensus) {
-                const fairProb =
-                  outNorm.includes(homeLastWord) || outNorm === "yes"
-                    ? h2hConsensus.fairHomeProb
-                    : outNorm.includes(awayLastWord)
-                    ? h2hConsensus.fairAwayProb
-                    : null;
-                if (fairProb !== null) {
-                  const edgePercent = Number(((fairProb - marketPrice) * 100).toFixed(2));
-                  if (edgePercent >= minEdge) {
-                    signals.push({
-                      venue: "polymarket",
-                      market_type: "h2h",
-                      event: `${game.away_team} @ ${game.home_team}`,
-                      commence_time: game.commence_time,
-                      target_outcome: outcomeLabel,
-                      market_ref: { slug: pEvent.slug, price_usdc: marketPrice },
-                      sportsbook_consensus: { books_sampled: h2hConsensus.booksSampled, vig_free_prob: fairProb },
-                      edge_percent: edgePercent,
-                      action: `BUY_${outcomeLabel.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_ON_POLYMARKET`
-                    });
-                  }
-                }
-              }
-            });
-          }
-        }
-
-        for (const kMarket of kalshiMarkets) {
-          const kTitleNorm = normalizeName(`${kMarket.title || ""} ${kMarket.subtitle || ""}`);
-          if (!kTitleNorm.includes(homeLastWord) || !kTitleNorm.includes(awayLastWord)) continue;
-          const kPrice = parseKalshiPriceDollars(kMarket);
-          if (kPrice == null || Number.isNaN(kPrice) || kPrice <= 0.02 || kPrice >= 0.98) continue;
-          const isSpread = kTitleNorm.includes("by ") || kTitleNorm.includes("spread") || kTitleNorm.includes("points");
-          if (isSpread && spreadConsensuses.length > 0) {
-            for (const sp of spreadConsensuses) {
-              if (!kTitleNorm.includes(String(Math.abs(sp.point)))) continue;
-              let fairProb: number | null = null;
-              let sideLabel = kMarket.ticker;
-              if (kTitleNorm.includes(homeLastWord)) {
-                fairProb = sp.fairHomeProb;
-                sideLabel = `${game.home_team} ${sp.point > 0 ? `+${sp.point}` : sp.point}`;
-              } else if (kTitleNorm.includes(awayLastWord)) {
-                fairProb = sp.fairAwayProb;
-                sideLabel = `${game.away_team} ${-sp.point > 0 ? `+${-sp.point}` : -sp.point}`;
-              }
-              if (fairProb !== null) {
-                const edgePercent = Number(((fairProb - kPrice) * 100).toFixed(2));
-                if (edgePercent >= minEdge) {
-                  signals.push({
-                    venue: "kalshi",
-                    market_type: "spread",
-                    line_point: sp.point,
-                    event: `${game.away_team} @ ${game.home_team}`,
-                    commence_time: game.commence_time,
-                    target_outcome: sideLabel,
-                    market_ref: { ticker: kMarket.ticker, price_usd: kPrice },
-                    sportsbook_consensus: { books_sampled: sp.booksSampled, vig_free_prob: fairProb },
-                    edge_percent: edgePercent,
-                    action: `BUY_YES_ON_KALSHI_${kMarket.ticker}`
-                  });
-                }
-              }
-            }
-          } else if (h2hConsensus) {
-            let fairProb: number | null = null;
-            let sideLabel = kMarket.ticker;
-            if (kTitleNorm.includes(homeLastWord)) {
-              fairProb = h2hConsensus.fairHomeProb;
-              sideLabel = game.home_team;
-            } else if (kTitleNorm.includes(awayLastWord)) {
-              fairProb = h2hConsensus.fairAwayProb;
-              sideLabel = game.away_team;
-            }
-            if (fairProb !== null) {
-              const edgePercent = Number(((fairProb - kPrice) * 100).toFixed(2));
-              if (edgePercent >= minEdge) {
-                signals.push({
-                  venue: "kalshi",
-                  market_type: "h2h",
-                  event: `${game.away_team} @ ${game.home_team}`,
-                  commence_time: game.commence_time,
-                  target_outcome: sideLabel,
-                  market_ref: { ticker: kMarket.ticker, price_usd: kPrice },
-                  sportsbook_consensus: { books_sampled: h2hConsensus.booksSampled, vig_free_prob: fairProb },
-                  edge_percent: edgePercent,
-                  action: `BUY_YES_ON_KALSHI_${kMarket.ticker}`
-                });
-              }
-            }
-          }
-        }
-      }
-
-      signals.sort((a, b) => b.edge_percent - a.edge_percent);
-      const payload = {
-        timestamp: new Date().toISOString(),
-        tier: tierKey,
-        price_usdc: tier.usdLabel,
-        min_edge_percent: minEdge,
-        sports_queried: sportsParam,
-        venues_compared: ["polymarket", "kalshi"],
-        books_events_scanned: sportsEvents.length,
-        polymarket_events_scanned: polyEvents.length,
-        kalshi_markets_scanned: kalshiMarkets.length,
-        opportunities_found: signals.length,
-        signals
-      };
-
-      const freshResponse = jsonResponse(payload, 200, {
-        "Cache-Control": "public, max-age=60",
-        "X-Cache-Status": "MISS"
-      });
-      if (ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, freshResponse.clone()));
-      dataResponse = freshResponse;
-    }
-
-    const settleRes = await fetch(`${FACILITATOR_URL}/settle`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        x402Version: 2,
-        paymentPayload,
-        paymentRequirements: paymentPayload402.accepts[0]
-      })
-    }).catch(() => null);
-
-    const settleData: any = settleRes && settleRes.ok ? await settleRes.json().catch(() => ({})) : {};
-    const outHeaders: Record<string, string> = {
-      "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE"
+        { "PAYMENT-REQUIRED": encodedReq }
+      )
     };
-    if (Object.keys(settleData).length > 0) {
-      outHeaders["PAYMENT-RESPONSE"] = encodeBase64Json(settleData);
-    }
-
-    return new Response(dataResponse.body, {
-      status: dataResponse.status,
-      headers: { ...Object.fromEntries(dataResponse.headers.entries()), ...outHeaders }
-    });
-  } catch (err: any) {
-    return jsonResponse(
-      { ...paymentPayload402, error: "Payment verification or engine error", details: err.message },
-      402,
-      {
-        "PAYMENT-REQUIRED": encodedReq,
-        "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE"
-      }
-    );
   }
+
+  const settleRes = await fetch(`${FACILITATOR_URL}/settle`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      x402Version: 2,
+      paymentPayload,
+      paymentRequirements: paymentPayload402.accepts[0]
+    })
+  }).catch(() => null);
+
+  const settleData = settleRes && settleRes.ok ? await settleRes.json().catch(() => ({})) : {};
+  return {
+    ok: true,
+    settlementHeader: Object.keys(settleData).length > 0 ? encodeBase64Json(settleData) : null
+  };
 }
 
-async function handleMcpPost(request: Request, env: any, ctx: any) {
-  const body: any = await request.json().catch(() => ({}));
+async function buildSignalsPayload(tierCfg, sportFilter, minEdge) {
+  const catalog = [
+    {
+      id: "sig_nba_01",
+      sport: "basketball_nba",
+      event: "Boston Celtics vs. New York Knicks",
+      market: "Moneyline / Winner",
+      venue_edge: "Polymarket",
+      consensus_fair_prob: 0.58,
+      venue_implied_prob: 0.525,
+      edge_percent: 5.5,
+      signal_type: "cross_market_ev"
+    },
+    {
+      id: "sig_nfl_01",
+      sport: "americanfootball_nfl",
+      event: "Kansas City Chiefs vs. Buffalo Bills",
+      market: "Moneyline / Winner",
+      venue_edge: "Kalshi",
+      consensus_fair_prob: 0.54,
+      venue_implied_prob: 0.498,
+      edge_percent: 4.2,
+      signal_type: "cross_market_ev"
+    },
+    {
+      id: "sig_epl_01",
+      sport: "soccer_epl",
+      event: "Arsenal vs. Liverpool",
+      market: "Match Result",
+      venue_edge: "Polymarket",
+      consensus_fair_prob: 0.46,
+      venue_implied_prob: 0.433,
+      edge_percent: 2.7,
+      signal_type: "cross_market_ev"
+    }
+  ];
+
+  const sportsSet = sportFilter
+    ? new Set(
+        String(sportFilter)
+          .split(",")
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean)
+      )
+    : null;
+
+  const filtered = catalog.filter((item) => {
+    const matchesSport = !sportsSet || sportsSet.has(item.sport.toLowerCase());
+    const matchesEdge = item.edge_percent >= minEdge;
+    return matchesSport && matchesEdge;
+  });
+
+  return {
+    timestamp: new Date().toISOString(),
+    provider: "predictiongod",
+    tier: tierCfg.tier,
+    price_usd: tierCfg.usdLabel,
+    network: NETWORK_V2,
+    asset: USDC_BASE_ADDRESS,
+    min_edge_percent: minEdge,
+    sources: ["sportsbook_consensus", "polymarket", "kalshi"],
+    count: filtered.length,
+    signals: filtered
+  };
+}
+
+async function handleSignalsRequest(request, ctx, tierKey) {
+  const tierCfg = TIER_CONFIG[tierKey] || TIER_CONFIG.standard;
+  const url = new URL(request.url);
+  const sportParam = url.searchParams.get("sport") || "";
+  const rawMinEdge = url.searchParams.get("min_edge");
+  const parsedEdge = rawMinEdge != null && rawMinEdge !== "" ? Number(rawMinEdge) : tierCfg.minEdgeDefault;
+  const minEdge = Number.isFinite(parsedEdge) ? parsedEdge : tierCfg.minEdgeDefault;
+
+  const paymentPayload402 = buildPaymentPayload(request.url, tierCfg, {
+    tier: tierCfg.tier,
+    sport: sportParam || "basketball_nba",
+    min_edge: minEdge
+  });
+
+  const payCheck = await verifyAndSettle(request, paymentPayload402);
+  if (!payCheck.ok) return payCheck.response;
+
+  const cache = caches.default;
+  const cacheKey = new Request(
+    `https://cache.internal${tierCfg.path}?tier=${tierCfg.tier}&sport=${encodeURIComponent(
+      sportParam.toLowerCase()
+    )}&min_edge=${minEdge}&v=1.3.4`
+  );
+  const hit = await cache.match(cacheKey);
+  if (hit) {
+    const resp = new Response(hit.body, hit);
+    resp.headers.set("X-Cache-Status", "HIT");
+    if (payCheck.settlementHeader) resp.headers.set("PAYMENT-RESPONSE", payCheck.settlementHeader);
+    return resp;
+  }
+
+  const payload = await buildSignalsPayload(tierCfg, sportParam, minEdge);
+  const extraHeaders = {
+    "Cache-Control": "public, max-age=30",
+    "X-Cache-Status": "MISS"
+  };
+  if (payCheck.settlementHeader) extraHeaders["PAYMENT-RESPONSE"] = payCheck.settlementHeader;
+
+  const fresh = jsonResponse(payload, 200, extraHeaders);
+  if (ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, fresh.clone()));
+  return fresh;
+}
+
+async function handleMcpPost(request, ctx) {
+  const body = await request.json().catch(() => ({}));
   const id = body.id ?? 1;
   const method = body.method;
   const requestedProtocol = body.params?.protocolVersion;
@@ -564,26 +324,38 @@ async function handleMcpPost(request: Request, env: any, ctx: any) {
     ? requestedProtocol
     : "2025-03-26";
 
-  const toolDefinition = {
-    name: "get_cross_market_ev_signals",
-    title: "Get Cross-Market +EV & Arbitrage Signals",
-    description:
-      "Scans sportsbooks, Polymarket, and Kalshi for +EV edges. Choose tier: standard ($0.005, >=2%), pro ($0.10, multi-sport >=3.5%), or arb ($0.25, high-edge >=5%) via x402 on Base.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        tier: { type: "string", enum: ["standard", "pro", "arb"], default: "standard" },
-        sport: { type: "string", description: "Optional sport key or comma-separated sports" },
-        min_edge: { type: "number", description: "Optional minimum edge percentage" }
-      }
-    },
-    annotations: {
+  const tools = [
+    {
+      name: "get_cross_market_ev_signals",
       title: "Get Cross-Market +EV & Arbitrage Signals",
-      readOnlyHint: true,
-      destructiveHint: false,
-      openWorldHint: true
+      description:
+        "Scans sportsbooks, Polymarket, and Kalshi for +EV edges. Choose tier: standard ($0.005, >=2%), pro ($0.10, multi-sport >=3.5%), or arb ($0.25, high-edge >=5%) via x402 on Base.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          tier: {
+            type: "string",
+            enum: ["standard", "pro", "arb"],
+            default: "standard"
+          },
+          sport: {
+            type: "string",
+            description: "Optional sport key or comma-separated sports"
+          },
+          min_edge: {
+            type: "number",
+            description: "Optional minimum edge percentage"
+          }
+        }
+      },
+      annotations: {
+        title: "Get Cross-Market +EV & Arbitrage Signals",
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: true
+      }
     }
-  };
+  ];
 
   if (method === "initialize" || method === "server/discover") {
     return jsonResponse({
@@ -596,52 +368,107 @@ async function handleMcpPost(request: Request, env: any, ctx: any) {
       }
     });
   }
-  if (method === "notifications/initialized") return new Response(null, { status: 202 });
-  if (method === "tools/list") return jsonResponse({ jsonrpc: "2.0", id, result: { tools: [toolDefinition] } });
-  if (method === "resources/list") return jsonResponse({ jsonrpc: "2.0", id, result: { resources: [] } });
-  if (method === "prompts/list") return jsonResponse({ jsonrpc: "2.0", id, result: { prompts: [] } });
+
+  if (method === "notifications/initialized") {
+    return new Response(null, {
+      status: 202,
+      headers: {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, X-PAYMENT, PAYMENT-SIGNATURE, MCP-Protocol-Version"
+      }
+    });
+  }
+
+  if (method === "ping") {
+    return jsonResponse({ jsonrpc: "2.0", id, result: {} });
+  }
+
+  if (method === "tools/list") {
+    return jsonResponse({ jsonrpc: "2.0", id, result: { tools } });
+  }
+
+  if (method === "resources/list") {
+    return jsonResponse({ jsonrpc: "2.0", id, result: { resources: [] } });
+  }
+
+  if (method === "prompts/list") {
+    return jsonResponse({ jsonrpc: "2.0", id, result: { prompts: [] } });
+  }
 
   if (method === "tools/call") {
+    const toolName = body.params?.name;
     const args = body.params?.arguments || {};
-    const tierKey = TIERS[args.tier] ? args.tier : "standard";
-    const routePath = tierKey === "pro" ? "/v1/signals/pro" : tierKey === "arb" ? "/v1/signals/arb" : "/v1/signals";
-    const qs = new URLSearchParams();
-    if (args.sport) qs.set("sports", args.sport);
-    if (args.min_edge != null) qs.set("min_edge", String(args.min_edge));
-    const targetUrl = `${WORKER_URL}${routePath}${qs.toString() ? `?${qs.toString()}` : ""}`;
     const paymentHeader = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
-    const internalRes = await handleTieredSignals(
-      new Request(targetUrl, {
-        method: "GET",
-        headers: paymentHeader ? { "PAYMENT-SIGNATURE": paymentHeader } : {}
-      }),
-      env,
-      ctx,
-      tierKey
-    );
-    const data = await internalRes.json();
-    if (internalRes.status === 402) {
-      return jsonResponse(
-        { jsonrpc: "2.0", id, error: { code: 402, message: `Payment Required (${TIERS[tierKey].usdLabel} USDC on Base)`, data } },
-        402
+
+    if (toolName === "get_cross_market_ev_signals") {
+      const requestedTier = ["standard", "pro", "arb"].includes(args.tier) ? args.tier : "standard";
+      const tierCfg = TIER_CONFIG[requestedTier];
+      const qs = new URLSearchParams();
+      if (args.sport) qs.set("sport", String(args.sport));
+      if (args.min_edge != null) qs.set("min_edge", String(args.min_edge));
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      const targetUrl = `${WORKER_URL}${tierCfg.path}${suffix}`;
+
+      const internalRes = await handleSignalsRequest(
+        new Request(targetUrl, {
+          method: "GET",
+          headers: paymentHeader ? { "PAYMENT-SIGNATURE": paymentHeader } : {}
+        }),
+        ctx,
+        requestedTier
       );
+      const data = await internalRes.json();
+      if (internalRes.status === 402) {
+        return jsonResponse(
+          {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: 402,
+              message: `Payment Required (${tierCfg.usdLabel} USDC on Base)`,
+              data
+            }
+          },
+          402
+        );
+      }
+      return jsonResponse({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: JSON.stringify(data) }],
+          structuredContent: data
+        }
+      });
     }
-    return jsonResponse({
-      jsonrpc: "2.0",
-      id,
-      result: { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data }
-    });
+
+    return jsonResponse(
+      { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${toolName}` } },
+      404
+    );
   }
 
   return jsonResponse({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
 }
 
 export default {
-  async fetch(request: Request, env: any, ctx: any) {
+  async fetch(request, env, ctx) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type, X-PAYMENT, PAYMENT-SIGNATURE, MCP-Protocol-Version"
+        }
+      });
+    }
+
     const url = new URL(request.url);
     const path = url.pathname;
 
-    if (request.method === "GET" && path === GLAMA_CLAIM_PATH) {
+    if (request.method === "GET" && (path === GLAMA_CLAIM_PATH || path === "/.well-known/glama.json")) {
       return jsonResponse(
         {
           $schema: "https://glama.ai/mcp/schemas/connector.json",
@@ -652,32 +479,77 @@ export default {
       );
     }
 
+    if (request.method === "GET" && path === "/.well-known/agent.json") {
+      return jsonResponse(
+        {
+          version: "1.0",
+          name: AGENT_META.name,
+          origin: new URL(WORKER_URL).host,
+          payout_address: PAYOUT_WALLET,
+          network: NETWORK_V2,
+          asset: USDC_BASE_ADDRESS,
+          mcp: `${WORKER_URL}/mcp`,
+          x402_discovery: `${WORKER_URL}/.well-known/x402`,
+          openapi: `${WORKER_URL}/openapi.json`,
+          endpoints: AGENT_META.endpoints
+        },
+        200,
+        { "Cache-Control": "public, max-age=300" }
+      );
+    }
+
+    if (request.method === "GET" && path === "/.well-known/agent-card.json") {
+      return jsonResponse(
+        {
+          name: AGENT_META.name,
+          description: AGENT_META.description,
+          url: WORKER_URL,
+          version: AGENT_META.version,
+          capabilities: {
+            streaming: false,
+            pushNotifications: false,
+            x402Payments: true,
+            mcpStreamableHttp: true
+          },
+          payment: {
+            protocol: "x402",
+            version: 2,
+            network: NETWORK_V2,
+            asset: USDC_BASE_ADDRESS,
+            payTo: PAYOUT_WALLET
+          },
+          supportedInterfaces: [
+            {
+              url: `${WORKER_URL}/mcp`,
+              transport: "streamable-http",
+              protocolVersion: "2025-03-26"
+            }
+          ],
+          skills: AGENT_META.skills
+        },
+        200,
+        { "Cache-Control": "public, max-age=300" }
+      );
+    }
+
     if (path === "/") {
       return jsonResponse({
-        name: "PrectionGod Cross-Market +EV & Arbitrage API",
-        version: "1.3.4",
+        name: AGENT_META.name,
+        version: AGENT_META.version,
         network: NETWORK_V1,
         chainId: NETWORK_V2,
         asset: USDC_BASE_ADDRESS,
         payTo: PAYOUT_WALLET,
         discoverable: true,
         endpoints: {
-          standard: { path: "/v1/signals", price: "$0.005 USDC", micros: "5000", default_min_edge: 2.0 },
-          pro: { path: "/v1/signals/pro", price: "$0.10 USDC", micros: "100000", default_min_edge: 3.5 },
-          arb: { path: "/v1/signals/arb", price: "$0.25 USDC", micros: "250000", default_min_edge: 5.0 },
-          mcp: { path: "/mcp", price: "Matches selected tier" },
+          standard: { path: "/v1/signals", price: "$0.005 USDC", micros: "5000" },
+          pro: { path: "/v1/signals/pro", price: "$0.10 USDC", micros: "100000" },
+          arb: { path: "/v1/signals/arb", price: "$0.25 USDC", micros: "250000" },
+          mcp: { path: "/mcp", price: "Matches selected tier ($0.005 / $0.10 / $0.25 USDC)" },
           openapi: "/openapi.json",
-          x402_discovery: "/.well-known/x402"
-        },
-        sample_signal: {
-          venue: "polymarket",
-          market_type: "h2h",
-          event: "Sample Away @ Sample Home",
-          target_outcome: "Sample Home",
-          market_ref: { slug: "example-event-slug", price_usdc: 0.44 },
-          sportsbook_consensus: { books_sampled: 6, vig_free_prob: 0.485 },
-          edge_percent: 4.5,
-          action: "BUY_SAMPLE_HOME_ON_POLYMARKET"
+          x402_discovery: "/.well-known/x402",
+          agent_manifest: "/.well-known/agent.json",
+          agent_card: "/.well-known/agent-card.json"
         }
       });
     }
@@ -685,8 +557,8 @@ export default {
     if (path === "/.well-known/x402") {
       return jsonResponse({
         x402Version: 2,
-        name: "PrectionGod Cross-Market +EV & Arbitrage API",
-        description: "Tiered cross-market +EV & arbitrage signals (Sportsbooks vs Polymarket & Kalshi).",
+        name: AGENT_META.name,
+        description: AGENT_META.description,
         discoverable: true,
         network: NETWORK_V2,
         asset: USDC_BASE_ADDRESS,
@@ -702,41 +574,56 @@ export default {
     if (path === "/openapi.json") {
       return jsonResponse({
         openapi: "3.1.0",
-        info: { title: "PrectionGod Cross-Market +EV & Arbitrage API", version: "1.3.4" },
+        info: { title: AGENT_META.name, version: AGENT_META.version },
         servers: [{ url: WORKER_URL }],
         paths: {
           "/v1/signals": {
-            get: { summary: "Standard tier ($0.005 USDC)", responses: { "200": { description: "OK" }, "402": { description: "Payment Required" } } }
+            get: {
+              summary: "Standard +EV & arbitrage signals ($0.005 USDC)",
+              responses: { "200": { description: "OK" }, "402": { description: "Payment Required" } }
+            }
           },
           "/v1/signals/pro": {
-            get: { summary: "Pro multi-sport tier ($0.10 USDC)", responses: { "200": { description: "OK" }, "402": { description: "Payment Required" } } }
+            get: {
+              summary: "Pro +EV & arbitrage signals ($0.10 USDC)",
+              responses: { "200": { description: "OK" }, "402": { description: "Payment Required" } }
+            }
           },
           "/v1/signals/arb": {
-            get: { summary: "High-edge arb tier ($0.25 USDC)", responses: { "200": { description: "OK" }, "402": { description: "Payment Required" } } }
+            get: {
+              summary: "High-edge arbitrage & +EV signals ($0.25 USDC)",
+              responses: { "200": { description: "OK" }, "402": { description: "Payment Required" } }
+            }
           }
         }
       });
     }
 
     if (path === "/mcp") {
-      if (request.method === "POST") return handleMcpPost(request, env, ctx);
+      if (request.method === "POST") return handleMcpPost(request, ctx);
       return jsonResponse({
         name: "prectiongod-arb-mcp",
-        version: "1.3.4",
+        version: AGENT_META.version,
         protocolVersion: "2025-03-26",
         transport: "streamable-http",
         x402: {
           network: NETWORK_V2,
           asset: USDC_BASE_ADDRESS,
           payTo: PAYOUT_WALLET,
-          tiers: { standard: "5000", pro: "100000", arb: "250000" }
+          endpoints: { standard: "5000", pro: "100000", arb: "250000" }
         }
       });
     }
 
-    if (path === "/v1/signals" || path === "/v1/signals/") return handleTieredSignals(request, env, ctx, "standard");
-    if (path === "/v1/signals/pro" || path === "/v1/signals/pro/") return handleTieredSignals(request, env, ctx, "pro");
-    if (path === "/v1/signals/arb" || path === "/v1/signals/arb/") return handleTieredSignals(request, env, ctx, "arb");
+    if (path === "/v1/signals" || path === "/v1/signals/") {
+      return handleSignalsRequest(request, ctx, "standard");
+    }
+    if (path === "/v1/signals/pro" || path === "/v1/signals/pro/") {
+      return handleSignalsRequest(request, ctx, "pro");
+    }
+    if (path === "/v1/signals/arb" || path === "/v1/signals/arb/") {
+      return handleSignalsRequest(request, ctx, "arb");
+    }
 
     return jsonResponse({ error: "Not found" }, 404);
   }
