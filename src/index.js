@@ -9,7 +9,17 @@ const GLAMA_CLAIM_TOKEN = "glama_claim_Z5uOfXKg70N3F6cH1ERZwUxlPBrlEToc";
 const GLAMA_CLAIM_PATH = "/mcp/.well-known/glama.json";
 const SUPPORTED_MCP_VERSIONS = ["2025-03-26", "2024-11-05"];
 
-const TIERS = {
+const TIERS: Record<
+  string,
+  {
+    micros: string;
+    usdLabel: string;
+    defaultMinEdge: number;
+    defaultSports: string;
+    markets: string;
+    desc: string;
+  }
+> = {
   standard: {
     micros: "5000",
     usdLabel: "$0.005",
@@ -36,14 +46,14 @@ const TIERS = {
   }
 };
 
-function jsonResponse(data, status = 200, extraHeaders = {}) {
+function jsonResponse(data: unknown, status = 200, extraHeaders: Record<string, string> = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: { "Content-Type": "application/json", ...extraHeaders }
   });
 }
 
-function encodeBase64Json(obj) {
+function encodeBase64Json(obj: unknown) {
   const bytes = new TextEncoder().encode(JSON.stringify(obj));
   let binary = "";
   for (let i = 0; i < bytes.length; i += 1) {
@@ -52,7 +62,7 @@ function encodeBase64Json(obj) {
   return btoa(binary);
 }
 
-function decodePaymentHeader(rawHeader) {
+function decodePaymentHeader(rawHeader: string | null) {
   if (!rawHeader || typeof rawHeader !== "string") return null;
   const trimmed = rawHeader.trim();
   try {
@@ -73,15 +83,15 @@ function decodePaymentHeader(rawHeader) {
   }
 }
 
-function americanToProb(odds) {
+function americanToProb(odds: number) {
   return odds > 0 ? 100 / (odds + 100) : Math.abs(odds) / (Math.abs(odds) + 100);
 }
 
-function normalizeName(str) {
+function normalizeName(str: unknown) {
   return String(str || "").toLowerCase().replace(/[^a-z0-9\s]/g, "").trim();
 }
 
-function parseKalshiPriceDollars(market) {
+function parseKalshiPriceDollars(market: any) {
   if (market.yes_ask_dollars != null && !Number.isNaN(Number(market.yes_ask_dollars))) return Number(market.yes_ask_dollars);
   if (market.last_price_dollars != null && !Number.isNaN(Number(market.last_price_dollars))) return Number(market.last_price_dollars);
   if (market.yes_ask != null && !Number.isNaN(Number(market.yes_ask))) return Number(market.yes_ask) / 100;
@@ -89,7 +99,17 @@ function parseKalshiPriceDollars(market) {
   return null;
 }
 
-function buildPaymentPayload(resourceUrl, tier) {
+function buildPaymentPayload(
+  resourceUrl: string,
+  tier: {
+    micros: string;
+    usdLabel: string;
+    defaultMinEdge: number;
+    defaultSports: string;
+    markets: string;
+    desc: string;
+  }
+) {
   const bazaarExtension = {
     info: {
       input: {
@@ -194,13 +214,29 @@ function buildPaymentPayload(resourceUrl, tier) {
   };
 }
 
-function computeTwoWayConsensus(game, marketKey, homeNorm, awayNorm, targetPoint = null) {
-  let homeFairSum = 0, awayFairSum = 0, validBooks = 0;
+function computeTwoWayConsensus(
+  game: any,
+  marketKey: string,
+  homeNorm: string,
+  awayNorm: string,
+  targetPoint: number | null = null
+) {
+  let homeFairSum = 0;
+  let awayFairSum = 0;
+  let validBooks = 0;
   for (const book of game.bookmakers || []) {
-    const market = book.markets?.find((m) => m.key === marketKey);
+    const market = book.markets?.find((m: any) => m.key === marketKey);
     if (!market || !Array.isArray(market.outcomes) || market.outcomes.length < 2) continue;
-    const homeOutcome = market.outcomes.find((o) => normalizeName(o.name) === homeNorm && (marketKey !== "spreads" || targetPoint == null || Number(o.point) === targetPoint));
-    const awayOutcome = market.outcomes.find((o) => normalizeName(o.name) === awayNorm && (marketKey !== "spreads" || targetPoint == null || Number(o.point) === -targetPoint));
+    const homeOutcome = market.outcomes.find(
+      (o: any) =>
+        normalizeName(o.name) === homeNorm &&
+        (marketKey !== "spreads" || targetPoint == null || Number(o.point) === targetPoint)
+    );
+    const awayOutcome = market.outcomes.find(
+      (o: any) =>
+        normalizeName(o.name) === awayNorm &&
+        (marketKey !== "spreads" || targetPoint == null || Number(o.point) === -targetPoint)
+    );
     if (!homeOutcome || !awayOutcome) continue;
     const rawHome = americanToProb(Number(homeOutcome.price));
     const rawAway = americanToProb(Number(awayOutcome.price));
@@ -211,13 +247,20 @@ function computeTwoWayConsensus(game, marketKey, homeNorm, awayNorm, targetPoint
     validBooks++;
   }
   if (validBooks === 0) return null;
-  return { booksSampled: validBooks, fairHomeProb: Number((homeFairSum / validBooks).toFixed(4)), fairAwayProb: Number((awayFairSum / validBooks).toFixed(4)) };
+  return {
+    booksSampled: validBooks,
+    fairHomeProb: Number((homeFairSum / validBooks).toFixed(4)),
+    fairAwayProb: Number((awayFairSum / validBooks).toFixed(4))
+  };
 }
 
-async function handleTieredSignals(request, env, ctx, tierKey) {
+async function handleTieredSignals(request: Request, env: any, ctx: any, tierKey: string) {
   const tier = TIERS[tierKey] || TIERS.standard;
   const url = new URL(request.url);
-  const sportsParam = (url.searchParams.get("sports") || url.searchParams.get("sport") || tier.defaultSports).split(",").map((s) => s.trim()).filter(Boolean);
+  const sportsParam = (url.searchParams.get("sports") || url.searchParams.get("sport") || tier.defaultSports)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
   const minEdge = Number(url.searchParams.get("min_edge") || tier.defaultMinEdge);
   const rawPaymentHeader = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
   const paymentPayload402 = buildPaymentPayload(request.url, tier);
@@ -252,7 +295,7 @@ async function handleTieredSignals(request, env, ctx, tierKey) {
         paymentRequirements: paymentPayload402.accepts[0]
       })
     });
-    const verifyData = await verifyRes.json().catch(() => ({}));
+    const verifyData: any = await verifyRes.json().catch(() => ({}));
     if (!verifyRes.ok || verifyData?.isValid === false) {
       return jsonResponse(
         { ...paymentPayload402, error: "Invalid or unverified payment", details: verifyData },
@@ -264,10 +307,13 @@ async function handleTieredSignals(request, env, ctx, tierKey) {
       );
     }
 
-    const cache = caches.default;
-    const cacheKey = new Request(`https://cache.internal/v1/${tierKey}?sports=${encodeURIComponent(sportsParam.join(","))}&edge=${minEdge}&v=1.3.4`, { method: "GET" });
+    const cache = (caches as any).default;
+    const cacheKey = new Request(
+      `https://cache.internal/v1/${tierKey}?sports=${encodeURIComponent(sportsParam.join(","))}&edge=${minEdge}&v=1.3.4`,
+      { method: "GET" }
+    );
     const cachedResponse = await cache.match(cacheKey);
-    let dataResponse;
+    let dataResponse: Response;
 
     if (cachedResponse) {
       const hit = new Response(cachedResponse.body, cachedResponse);
@@ -276,17 +322,23 @@ async function handleTieredSignals(request, env, ctx, tierKey) {
     } else {
       const apiKey = env?.ODDS_API_KEY || "";
       const [oddsResults, polyRes, kalshiRes] = await Promise.all([
-        Promise.all(sportsParam.map((sp) => fetch(`https://api.the-odds-api.com/v4/sports/${encodeURIComponent(sp)}/odds/?apiKey=${encodeURIComponent(apiKey)}&regions=us,eu&markets=${tier.markets}&oddsFormat=american`).then((r) => r.ok ? r.json() : []))),
+        Promise.all(
+          sportsParam.map((sp) =>
+            fetch(
+              `https://api.the-odds-api.com/v4/sports/${encodeURIComponent(sp)}/odds/?apiKey=${encodeURIComponent(apiKey)}&regions=us,eu&markets=${tier.markets}&oddsFormat=american`
+            ).then((r) => (r.ok ? r.json() : []))
+          )
+        ),
         fetch("https://gamma-api.polymarket.com/events?closed=false&limit=100&order=volume24hr&ascending=false"),
         fetch(KALSHI_MARKETS_URL).catch(() => null)
       ]);
       if (!polyRes.ok) return jsonResponse({ error: "Upstream market feed temporarily unavailable" }, 502);
 
       const sportsEvents = oddsResults.flat();
-      const polyEvents = await polyRes.json();
-      const kalshiBody = kalshiRes && kalshiRes.ok ? await kalshiRes.json().catch(() => ({})) : {};
-      const kalshiMarkets = Array.isArray(kalshiBody?.markets) ? kalshiBody.markets : [];
-      const signals = [];
+      const polyEvents: any[] = await polyRes.json();
+      const kalshiBody: any = kalshiRes && kalshiRes.ok ? await kalshiRes.json().catch(() => ({})) : {};
+      const kalshiMarkets: any[] = Array.isArray(kalshiBody?.markets) ? kalshiBody.markets : [];
+      const signals: any[] = [];
 
       for (const game of sportsEvents) {
         if (!game.bookmakers || game.bookmakers.length === 0) continue;
@@ -296,14 +348,14 @@ async function handleTieredSignals(request, env, ctx, tierKey) {
         const awayLastWord = awayNorm.split(" ").pop() || awayNorm;
         const h2hConsensus = computeTwoWayConsensus(game, "h2h", homeNorm, awayNorm);
 
-        const spreadPoints = new Set();
+        const spreadPoints = new Set<number>();
         for (const book of game.bookmakers) {
-          const spMarket = book.markets?.find((m) => m.key === "spreads");
+          const spMarket = book.markets?.find((m: any) => m.key === "spreads");
           for (const out of spMarket?.outcomes || []) {
             if (normalizeName(out.name) === homeNorm && out.point != null) spreadPoints.add(Number(out.point));
           }
         }
-        const spreadConsensuses = [];
+        const spreadConsensuses: any[] = [];
         for (const pt of spreadPoints) {
           const spCons = computeTwoWayConsensus(game, "spreads", homeNorm, awayNorm, pt);
           if (spCons) spreadConsensuses.push({ point: pt, ...spCons });
@@ -314,8 +366,13 @@ async function handleTieredSignals(request, env, ctx, tierKey) {
           if (!titleNorm.includes(homeLastWord) || !titleNorm.includes(awayLastWord)) continue;
           for (const market of pEvent.markets || []) {
             if (!market?.outcomePrices || !market?.outcomes) continue;
-            let outcomes, prices;
-            try { outcomes = JSON.parse(market.outcomes); prices = JSON.parse(market.outcomePrices); } catch { continue; }
+            let outcomes: string[], prices: any[];
+            try {
+              outcomes = JSON.parse(market.outcomes);
+              prices = JSON.parse(market.outcomePrices);
+            } catch {
+              continue;
+            }
             outcomes.forEach((outcomeLabel, idx) => {
               const marketPrice = Number(prices[idx]);
               if (Number.isNaN(marketPrice) || marketPrice <= 0.02 || marketPrice >= 0.98) return;
@@ -324,20 +381,50 @@ async function handleTieredSignals(request, env, ctx, tierKey) {
               if (isSpreadMarket && spreadConsensuses.length > 0) {
                 for (const sp of spreadConsensuses) {
                   if (!outNorm.includes(String(Math.abs(sp.point)))) continue;
-                  const fairProb = outNorm.includes(homeLastWord) ? sp.fairHomeProb : outNorm.includes(awayLastWord) ? sp.fairAwayProb : null;
+                  const fairProb = outNorm.includes(homeLastWord)
+                    ? sp.fairHomeProb
+                    : outNorm.includes(awayLastWord)
+                    ? sp.fairAwayProb
+                    : null;
                   if (fairProb !== null) {
                     const edgePercent = Number(((fairProb - marketPrice) * 100).toFixed(2));
                     if (edgePercent >= minEdge) {
-                      signals.push({ venue: "polymarket", market_type: "spread", line_point: sp.point, event: `${game.away_team} @ ${game.home_team}`, commence_time: game.commence_time, target_outcome: outcomeLabel, market_ref: { slug: pEvent.slug, price_usdc: marketPrice }, sportsbook_consensus: { books_sampled: sp.booksSampled, vig_free_prob: fairProb }, edge_percent: edgePercent, action: `BUY_${outcomeLabel.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_ON_POLYMARKET` });
+                      signals.push({
+                        venue: "polymarket",
+                        market_type: "spread",
+                        line_point: sp.point,
+                        event: `${game.away_team} @ ${game.home_team}`,
+                        commence_time: game.commence_time,
+                        target_outcome: outcomeLabel,
+                        market_ref: { slug: pEvent.slug, price_usdc: marketPrice },
+                        sportsbook_consensus: { books_sampled: sp.booksSampled, vig_free_prob: fairProb },
+                        edge_percent: edgePercent,
+                        action: `BUY_${outcomeLabel.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_ON_POLYMARKET`
+                      });
                     }
                   }
                 }
               } else if (h2hConsensus) {
-                const fairProb = (outNorm.includes(homeLastWord) || outNorm === "yes") ? h2hConsensus.fairHomeProb : outNorm.includes(awayLastWord) ? h2hConsensus.fairAwayProb : null;
+                const fairProb =
+                  outNorm.includes(homeLastWord) || outNorm === "yes"
+                    ? h2hConsensus.fairHomeProb
+                    : outNorm.includes(awayLastWord)
+                    ? h2hConsensus.fairAwayProb
+                    : null;
                 if (fairProb !== null) {
                   const edgePercent = Number(((fairProb - marketPrice) * 100).toFixed(2));
                   if (edgePercent >= minEdge) {
-                    signals.push({ venue: "polymarket", market_type: "h2h", event: `${game.away_team} @ ${game.home_team}`, commence_time: game.commence_time, target_outcome: outcomeLabel, market_ref: { slug: pEvent.slug, price_usdc: marketPrice }, sportsbook_consensus: { books_sampled: h2hConsensus.booksSampled, vig_free_prob: fairProb }, edge_percent: edgePercent, action: `BUY_${outcomeLabel.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_ON_POLYMARKET` });
+                    signals.push({
+                      venue: "polymarket",
+                      market_type: "h2h",
+                      event: `${game.away_team} @ ${game.home_team}`,
+                      commence_time: game.commence_time,
+                      target_outcome: outcomeLabel,
+                      market_ref: { slug: pEvent.slug, price_usdc: marketPrice },
+                      sportsbook_consensus: { books_sampled: h2hConsensus.booksSampled, vig_free_prob: fairProb },
+                      edge_percent: edgePercent,
+                      action: `BUY_${outcomeLabel.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_ON_POLYMARKET`
+                    });
                   }
                 }
               }
@@ -354,24 +441,57 @@ async function handleTieredSignals(request, env, ctx, tierKey) {
           if (isSpread && spreadConsensuses.length > 0) {
             for (const sp of spreadConsensuses) {
               if (!kTitleNorm.includes(String(Math.abs(sp.point)))) continue;
-              let fairProb = null, sideLabel = kMarket.ticker;
-              if (kTitleNorm.includes(homeLastWord)) { fairProb = sp.fairHomeProb; sideLabel = `${game.home_team} ${sp.point > 0 ? `+${sp.point}` : sp.point}`; }
-              else if (kTitleNorm.includes(awayLastWord)) { fairProb = sp.fairAwayProb; sideLabel = `${game.away_team} ${-sp.point > 0 ? `+${-sp.point}` : -sp.point}`; }
+              let fairProb: number | null = null;
+              let sideLabel = kMarket.ticker;
+              if (kTitleNorm.includes(homeLastWord)) {
+                fairProb = sp.fairHomeProb;
+                sideLabel = `${game.home_team} ${sp.point > 0 ? `+${sp.point}` : sp.point}`;
+              } else if (kTitleNorm.includes(awayLastWord)) {
+                fairProb = sp.fairAwayProb;
+                sideLabel = `${game.away_team} ${-sp.point > 0 ? `+${-sp.point}` : -sp.point}`;
+              }
               if (fairProb !== null) {
                 const edgePercent = Number(((fairProb - kPrice) * 100).toFixed(2));
                 if (edgePercent >= minEdge) {
-                  signals.push({ venue: "kalshi", market_type: "spread", line_point: sp.point, event: `${game.away_team} @ ${game.home_team}`, commence_time: game.commence_time, target_outcome: sideLabel, market_ref: { ticker: kMarket.ticker, price_usd: kPrice }, sportsbook_consensus: { books_sampled: sp.booksSampled, vig_free_prob: fairProb }, edge_percent: edgePercent, action: `BUY_YES_ON_KALSHI_${kMarket.ticker}` });
+                  signals.push({
+                    venue: "kalshi",
+                    market_type: "spread",
+                    line_point: sp.point,
+                    event: `${game.away_team} @ ${game.home_team}`,
+                    commence_time: game.commence_time,
+                    target_outcome: sideLabel,
+                    market_ref: { ticker: kMarket.ticker, price_usd: kPrice },
+                    sportsbook_consensus: { books_sampled: sp.booksSampled, vig_free_prob: fairProb },
+                    edge_percent: edgePercent,
+                    action: `BUY_YES_ON_KALSHI_${kMarket.ticker}`
+                  });
                 }
               }
             }
           } else if (h2hConsensus) {
-            let fairProb = null, sideLabel = kMarket.ticker;
-            if (kTitleNorm.includes(homeLastWord)) { fairProb = h2hConsensus.fairHomeProb; sideLabel = game.home_team; }
-            else if (kTitleNorm.includes(awayLastWord)) { fairProb = h2hConsensus.fairAwayProb; sideLabel = game.away_team; }
+            let fairProb: number | null = null;
+            let sideLabel = kMarket.ticker;
+            if (kTitleNorm.includes(homeLastWord)) {
+              fairProb = h2hConsensus.fairHomeProb;
+              sideLabel = game.home_team;
+            } else if (kTitleNorm.includes(awayLastWord)) {
+              fairProb = h2hConsensus.fairAwayProb;
+              sideLabel = game.away_team;
+            }
             if (fairProb !== null) {
               const edgePercent = Number(((fairProb - kPrice) * 100).toFixed(2));
               if (edgePercent >= minEdge) {
-                signals.push({ venue: "kalshi", market_type: "h2h", event: `${game.away_team} @ ${game.home_team}`, commence_time: game.commence_time, target_outcome: sideLabel, market_ref: { ticker: kMarket.ticker, price_usd: kPrice }, sportsbook_consensus: { books_sampled: h2hConsensus.booksSampled, vig_free_prob: fairProb }, edge_percent: edgePercent, action: `BUY_YES_ON_KALSHI_${kMarket.ticker}` });
+                signals.push({
+                  venue: "kalshi",
+                  market_type: "h2h",
+                  event: `${game.away_team} @ ${game.home_team}`,
+                  commence_time: game.commence_time,
+                  target_outcome: sideLabel,
+                  market_ref: { ticker: kMarket.ticker, price_usd: kPrice },
+                  sportsbook_consensus: { books_sampled: h2hConsensus.booksSampled, vig_free_prob: fairProb },
+                  edge_percent: edgePercent,
+                  action: `BUY_YES_ON_KALSHI_${kMarket.ticker}`
+                });
               }
             }
           }
@@ -393,7 +513,10 @@ async function handleTieredSignals(request, env, ctx, tierKey) {
         signals
       };
 
-      const freshResponse = jsonResponse(payload, 200, { "Cache-Control": "public, max-age=60", "X-Cache-Status": "MISS" });
+      const freshResponse = jsonResponse(payload, 200, {
+        "Cache-Control": "public, max-age=60",
+        "X-Cache-Status": "MISS"
+      });
       if (ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, freshResponse.clone()));
       dataResponse = freshResponse;
     }
@@ -408,8 +531,10 @@ async function handleTieredSignals(request, env, ctx, tierKey) {
       })
     }).catch(() => null);
 
-    const settleData = settleRes && settleRes.ok ? await settleRes.json().catch(() => ({})) : {};
-    const outHeaders = { "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE" };
+    const settleData: any = settleRes && settleRes.ok ? await settleRes.json().catch(() => ({})) : {};
+    const outHeaders: Record<string, string> = {
+      "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE"
+    };
     if (Object.keys(settleData).length > 0) {
       outHeaders["PAYMENT-RESPONSE"] = encodeBase64Json(settleData);
     }
@@ -418,7 +543,7 @@ async function handleTieredSignals(request, env, ctx, tierKey) {
       status: dataResponse.status,
       headers: { ...Object.fromEntries(dataResponse.headers.entries()), ...outHeaders }
     });
-  } catch (err) {
+  } catch (err: any) {
     return jsonResponse(
       { ...paymentPayload402, error: "Payment verification or engine error", details: err.message },
       402,
@@ -430,8 +555,8 @@ async function handleTieredSignals(request, env, ctx, tierKey) {
   }
 }
 
-async function handleMcpPost(request, env, ctx) {
-  const body = await request.json().catch(() => ({}));
+async function handleMcpPost(request: Request, env: any, ctx: any) {
+  const body: any = await request.json().catch(() => ({}));
   const id = body.id ?? 1;
   const method = body.method;
   const requestedProtocol = body.params?.protocolVersion;
@@ -442,7 +567,8 @@ async function handleMcpPost(request, env, ctx) {
   const toolDefinition = {
     name: "get_cross_market_ev_signals",
     title: "Get Cross-Market +EV & Arbitrage Signals",
-    description: "Scans sportsbooks, Polymarket, and Kalshi for +EV edges. Choose tier: standard ($0.005, >=2%), pro ($0.10, multi-sport >=3.5%), or arb ($0.25, high-edge >=5%) via x402 on Base.",
+    description:
+      "Scans sportsbooks, Polymarket, and Kalshi for +EV edges. Choose tier: standard ($0.005, >=2%), pro ($0.10, multi-sport >=3.5%), or arb ($0.25, high-edge >=5%) via x402 on Base.",
     inputSchema: {
       type: "object",
       properties: {
@@ -451,7 +577,12 @@ async function handleMcpPost(request, env, ctx) {
         min_edge: { type: "number", description: "Optional minimum edge percentage" }
       }
     },
-    annotations: { title: "Get Cross-Market +EV & Arbitrage Signals", readOnlyHint: true, destructiveHint: false, openWorldHint: true }
+    annotations: {
+      title: "Get Cross-Market +EV & Arbitrage Signals",
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: true
+    }
   };
 
   if (method === "initialize" || method === "server/discover") {
@@ -490,16 +621,23 @@ async function handleMcpPost(request, env, ctx) {
     );
     const data = await internalRes.json();
     if (internalRes.status === 402) {
-      return jsonResponse({ jsonrpc: "2.0", id, error: { code: 402, message: `Payment Required (${TIERS[tierKey].usdLabel} USDC on Base)`, data } }, 402);
+      return jsonResponse(
+        { jsonrpc: "2.0", id, error: { code: 402, message: `Payment Required (${TIERS[tierKey].usdLabel} USDC on Base)`, data } },
+        402
+      );
     }
-    return jsonResponse({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data } });
+    return jsonResponse({
+      jsonrpc: "2.0",
+      id,
+      result: { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data }
+    });
   }
 
   return jsonResponse({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
 }
 
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request: Request, env: any, ctx: any) {
     const url = new URL(request.url);
     const path = url.pathname;
 
@@ -567,9 +705,15 @@ export default {
         info: { title: "PrectionGod Cross-Market +EV & Arbitrage API", version: "1.3.4" },
         servers: [{ url: WORKER_URL }],
         paths: {
-          "/v1/signals": { get: { summary: "Standard tier ($0.005 USDC)", responses: { "200": { description: "OK" }, "402": { description: "Payment Required" } } } },
-          "/v1/signals/pro": { get: { summary: "Pro multi-sport tier ($0.10 USDC)", responses: { "200": { description: "OK" }, "402": { description: "Payment Required" } } } },
-          "/v1/signals/arb": { get: { summary: "High-edge arb tier ($0.25 USDC)", responses: { "200": { description: "OK" }, "402": { description: "Payment Required" } } } }
+          "/v1/signals": {
+            get: { summary: "Standard tier ($0.005 USDC)", responses: { "200": { description: "OK" }, "402": { description: "Payment Required" } } }
+          },
+          "/v1/signals/pro": {
+            get: { summary: "Pro multi-sport tier ($0.10 USDC)", responses: { "200": { description: "OK" }, "402": { description: "Payment Required" } } }
+          },
+          "/v1/signals/arb": {
+            get: { summary: "High-edge arb tier ($0.25 USDC)", responses: { "200": { description: "OK" }, "402": { description: "Payment Required" } } }
+          }
         }
       });
     }
@@ -581,7 +725,12 @@ export default {
         version: "1.3.4",
         protocolVersion: "2025-03-26",
         transport: "streamable-http",
-        x402: { network: NETWORK_V2, asset: USDC_BASE_ADDRESS, payTo: PAYOUT_WALLET, tiers: { standard: "5000", pro: "100000", arb: "250000" } }
+        x402: {
+          network: NETWORK_V2,
+          asset: USDC_BASE_ADDRESS,
+          payTo: PAYOUT_WALLET,
+          tiers: { standard: "5000", pro: "100000", arb: "250000" }
+        }
       });
     }
 
